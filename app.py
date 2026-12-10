@@ -1,7 +1,9 @@
 """TMFU Kick Remover - TMFU audiovibe."""
 import os
 import sys
+import subprocess
 import threading
+import traceback
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
@@ -17,6 +19,16 @@ os.environ['PATH'] += os.pathsep + '/opt/homebrew/bin' + os.pathsep + '/usr/loca
 import kick_engine as ke  # noqa: E402
 
 APP_NAME = 'TMFU Kick Remover'
+LOG = os.path.expanduser('~/Library/Logs/TMFU Kick Remover.log')
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, 'a') as f:
+            f.write(msg + '\n')
+    except OSError:
+        pass
 FILETYPES = [('Audio', '*.wav *.wave *.aif *.aiff *.flac *.mp3 *.WAV *.AIF *.AIFF *.FLAC *.MP3'),
              ('Tutti i file', '*.*')]
 
@@ -86,14 +98,27 @@ class App:
 
     def work(self, path, sens, cleanup, click):
         try:
+            log(f'--- {path}\nPATH={os.environ.get("PATH")}')
             x, sr = ke.load_audio(path)
             rest, kick, onsets, _ = ke.process(x, sr, sens=sens, cleanup=cleanup, click=click, verbose=False)
             base = os.path.splitext(path)[0]
-            ke.save_wav(base + ' - senza kick.wav', rest, sr, 24)
-            ke.save_wav(base + ' - solo kick.wav', kick, sr, 24)
-            self.root.after(0, self.done, None, len(onsets), os.path.dirname(path))
+            outs = [base + ' - senza kick.wav', base + ' - solo kick.wav']
+            for out, data in zip(outs, (rest, kick)):
+                ke.save_wav(out, data, sr, 24)
+                if not os.path.isfile(out) or os.path.getsize(out) == 0:
+                    raise IOError(f'Il file non è stato scritto:\n{out}')
+                log(f'salvato: {out}')
+            self.root.after(0, self.done, None, len(onsets), outs)
         except Exception as e:  # noqa: BLE001
-            self.root.after(0, self.done, f'{type(e).__name__}: {e}', 0, None)
+            tb = traceback.format_exc()
+            log(tb)
+            if isinstance(e, subprocess.CalledProcessError):
+                msg = (f'ffmpeg non è riuscito a leggere o scrivere il file (codice {e.returncode}).\n'
+                       'Se il brano è su Scrivania/Documenti/Download, consenti l\'accesso in '
+                       'Impostazioni di Sistema > Privacy e sicurezza > File e cartelle.')
+            else:
+                msg = f'{type(e).__name__}: {e}'
+            self.root.after(0, self.done, f'{msg}\n\nDettagli nel log:\n{LOG}', 0, None)
 
     def done(self, err, n, folder):
         self.bar.stop()
@@ -103,8 +128,12 @@ class App:
             self.status.config(text='Errore.')
             messagebox.showerror(APP_NAME, f"Si è verificato un errore:\n\n{err}")
         else:
+            outs = folder
             self.status.config(text=f'Fatto: {n} kick trovati.')
-            messagebox.showinfo(APP_NAME, f'Fatto! Kick trovati: {n}\n\nFile salvati in:\n{folder}')
+            names = '\n'.join(os.path.basename(o) for o in outs)
+            messagebox.showinfo(APP_NAME, f'Fatto! Kick trovati: {n}\n\nFile salvati in:\n'
+                                          f'{os.path.dirname(outs[0])}\n\n{names}')
+            subprocess.run(['open', '-R', outs[0]], check=False)
 
 
 def main():
