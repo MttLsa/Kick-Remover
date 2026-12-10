@@ -29,11 +29,10 @@ jobs:
 
       - name: ffmpeg statico x86_64
         run: |
-          for i in 1 2 3 4; do
-            curl -fL -o ffmpeg.zip https://evermeet.cx/ffmpeg/getrelease/zip && break
-            sleep $((i*10))
-          done
-          unzip -o ffmpeg.zip
+          python -m pip download imageio-ffmpeg --no-deps --only-binary=:all: \
+            --platform macosx_10_9_x86_64 -d ffw
+          unzip -o ffw/*.whl 'imageio_ffmpeg/binaries/*' -d ffw
+          cp ffw/imageio_ffmpeg/binaries/ffmpeg-* ffmpeg
           chmod +x ffmpeg
           file ffmpeg
           ./ffmpeg -version | head -1
