@@ -1,7 +1,7 @@
 # TMFU Kick Remover
 
 App per macOS (Intel, da macOS 12 in su) di **TMFU audiovibe** che rimuove solo il kick da un brano intero.
-Esporta accanto al file originale `<nome> - senza kick.wav` e `<nome> - solo kick.wav` (24 bit).
+Esporta `<nome> - senza kick.wav` e `<nome> - solo kick.wav` (24 bit) accanto al file originale, oppure nella cartella scelta con **Imposta cartella** (la scelta viene ricordata).
 Formati supportati: WAV, AIFF, FLAC, MP3 (ffmpeg è già incluso).
 
 ## Scaricare

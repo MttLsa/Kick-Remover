@@ -1,6 +1,7 @@
 """TMFU Kick Remover - TMFU audiovibe."""
 import os
 import sys
+import json
 import subprocess
 import threading
 import traceback
@@ -19,6 +20,7 @@ os.environ['PATH'] += os.pathsep + '/opt/homebrew/bin' + os.pathsep + '/usr/loca
 import kick_engine as ke  # noqa: E402
 
 APP_NAME = 'TMFU Kick Remover'
+CFG = os.path.expanduser('~/Library/Application Support/TMFU Kick Remover/config.json')
 LOG = os.path.expanduser('~/Library/Logs/TMFU Kick Remover.log')
 
 
@@ -37,6 +39,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.path = None
+        self.outdir = self._load_outdir()
         root.title(APP_NAME)
         root.resizable(False, False)
         fam = 'Inter' if 'Inter' in tkfont.families() else tkfont.nametofont('TkDefaultFont').actual('family')
@@ -55,19 +58,25 @@ class App:
         self.lbl_file = ttk.Label(frm, text='Nessun brano selezionato', width=42)
         self.lbl_file.grid(row=2, column=1, columnspan=2, sticky='w', padx=10)
 
+        self.btn_dir = ttk.Button(frm, text='Imposta cartella', command=self.set_folder)
+        self.btn_dir.grid(row=3, column=0, sticky='w', pady=(8, 0))
+        self.lbl_dir = ttk.Label(frm, width=42)
+        self.lbl_dir.grid(row=3, column=1, columnspan=2, sticky='w', padx=10, pady=(8, 0))
+        self._show_outdir()
+
         self.sens = tk.DoubleVar(value=1.0)
         self.click = tk.DoubleVar(value=1.0)
         self.cleanup = tk.DoubleVar(value=0.0)
-        self._slider(frm, 3, 'Sensibilità', self.sens, 0.5, 2.0)
-        self._slider(frm, 4, 'Rimozione click', self.click, 0.0, 1.0)
-        self._slider(frm, 5, 'Pulizia extra', self.cleanup, 0.0, 1.0)
+        self._slider(frm, 4, 'Sensibilità', self.sens, 0.5, 2.0)
+        self._slider(frm, 5, 'Rimozione click', self.click, 0.0, 1.0)
+        self._slider(frm, 6, 'Pulizia extra', self.cleanup, 0.0, 1.0)
 
         self.btn_run = ttk.Button(frm, text='Elabora ed esporta', command=self.start, state='disabled')
-        self.btn_run.grid(row=6, column=0, columnspan=3, pady=(16, 8), sticky='we')
+        self.btn_run.grid(row=7, column=0, columnspan=3, pady=(16, 8), sticky='we')
         self.bar = ttk.Progressbar(frm, mode='indeterminate')
-        self.bar.grid(row=7, column=0, columnspan=3, sticky='we')
+        self.bar.grid(row=8, column=0, columnspan=3, sticky='we')
         self.status = ttk.Label(frm, text='')
-        self.status.grid(row=8, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        self.status.grid(row=9, column=0, columnspan=3, sticky='w', pady=(6, 0))
 
     def _slider(self, frm, row, text, var, lo, hi):
         ttk.Label(frm, text=text).grid(row=row, column=0, sticky='w', pady=6)
@@ -77,6 +86,33 @@ class App:
         upd = lambda *_: val.config(text=f'{var.get():.2f}')
         var.trace_add('write', upd)
         upd()
+
+    def _load_outdir(self):
+        try:
+            d = json.load(open(CFG)).get('outdir')
+            return d if d and os.path.isdir(d) else None
+        except (OSError, ValueError):
+            return None
+
+    def _show_outdir(self):
+        self.lbl_dir.config(text=('Esporta in: ' + os.path.basename(self.outdir.rstrip('/')) + '/')
+                            if self.outdir else 'Esporta in: accanto al file originale')
+
+    def set_folder(self):
+        d = filedialog.askdirectory(title='Scegli la cartella di esportazione', mustexist=True,
+                                    initialdir=self.outdir or os.path.expanduser('~/Music'))
+        if not d:
+            return
+        if not os.access(d, os.W_OK):
+            messagebox.showerror(APP_NAME, f'Non posso scrivere in questa cartella:\n{d}')
+            return
+        self.outdir = d
+        self._show_outdir()
+        try:
+            os.makedirs(os.path.dirname(CFG), exist_ok=True)
+            json.dump({'outdir': d}, open(CFG, 'w'))
+        except OSError:
+            pass
 
     def open_file(self):
         p = filedialog.askopenfilename(title='Apri brano', filetypes=FILETYPES)
@@ -91,17 +127,20 @@ class App:
             return
         self.btn_run.config(state='disabled')
         self.btn_open.config(state='disabled')
+        self.btn_dir.config(state='disabled')
         self.status.config(text='Elaborazione in corso…')
         self.bar.start(12)
-        args = (self.path, self.sens.get(), self.cleanup.get(), self.click.get())
+        args = (self.path, self.sens.get(), self.cleanup.get(), self.click.get(), self.outdir)
         threading.Thread(target=self.work, args=args, daemon=True).start()
 
-    def work(self, path, sens, cleanup, click):
+    def work(self, path, sens, cleanup, click, outdir=None):
         try:
             log(f'--- {path}\nPATH={os.environ.get("PATH")}')
             x, sr = ke.load_audio(path)
             rest, kick, onsets, _ = ke.process(x, sr, sens=sens, cleanup=cleanup, click=click, verbose=False)
             base = os.path.splitext(path)[0]
+            if outdir:
+                base = os.path.join(outdir, os.path.basename(base))
             outs = [base + ' - senza kick.wav', base + ' - solo kick.wav']
             for out, data in zip(outs, (rest, kick)):
                 ke.save_wav(out, data, sr, 24)
@@ -124,6 +163,7 @@ class App:
         self.bar.stop()
         self.btn_run.config(state='normal')
         self.btn_open.config(state='normal')
+        self.btn_dir.config(state='normal')
         if err:
             self.status.config(text='Errore.')
             messagebox.showerror(APP_NAME, f"Si è verificato un errore:\n\n{err}")
