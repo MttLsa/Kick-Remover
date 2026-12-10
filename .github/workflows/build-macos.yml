@@ -52,6 +52,8 @@ jobs:
             "dist/TMFU Kick Remover.app/Contents/Info.plist" || \
           /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 12.0" \
             "dist/TMFU Kick Remover.app/Contents/Info.plist"
+          codesign --force --deep --sign - "dist/TMFU Kick Remover.app"
+          codesign --verify --deep --strict --verbose=2 "dist/TMFU Kick Remover.app"
           cd dist && ditto -c -k --sequesterRsrc --keepParent "TMFU Kick Remover.app" "TMFU-Kick-Remover-macOS-Intel.zip"
 
       - uses: actions/upload-artifact@v4
