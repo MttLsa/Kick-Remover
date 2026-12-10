@@ -1,0 +1,117 @@
+"""TMFU Kick Remover - TMFU audiovibe."""
+import os
+import sys
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import tkinter.font as tkfont
+
+# ffmpeg incluso nell'app: lo mettiamo in testa al PATH prima di usare il motore
+_base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+for _d in (_base, os.path.join(_base, 'bin')):
+    if os.path.isfile(os.path.join(_d, 'ffmpeg')):
+        os.environ['PATH'] = _d + os.pathsep + os.environ.get('PATH', '')
+        break
+os.environ['PATH'] += os.pathsep + '/opt/homebrew/bin' + os.pathsep + '/usr/local/bin'
+
+import kick_engine as ke  # noqa: E402
+
+APP_NAME = 'TMFU Kick Remover'
+FILETYPES = [('Audio', '*.wav *.wave *.aif *.aiff *.flac *.mp3 *.WAV *.AIF *.AIFF *.FLAC *.MP3'),
+             ('Tutti i file', '*.*')]
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.path = None
+        root.title(APP_NAME)
+        root.resizable(False, False)
+        fam = 'Inter' if 'Inter' in tkfont.families() else tkfont.nametofont('TkDefaultFont').actual('family')
+        self.f = (fam, 13)
+        style = ttk.Style()
+        for s in ('TLabel', 'TButton', 'TScale'):
+            style.configure(s, font=self.f)
+
+        frm = ttk.Frame(root, padding=20)
+        frm.grid()
+        ttk.Label(frm, text=APP_NAME, font=(fam, 18, 'bold')).grid(columnspan=3, sticky='w')
+        ttk.Label(frm, text='by TMFU audiovibe', font=(fam, 11)).grid(columnspan=3, sticky='w', pady=(0, 12))
+
+        self.btn_open = ttk.Button(frm, text='Apri brano', command=self.open_file)
+        self.btn_open.grid(row=2, column=0, sticky='w')
+        self.lbl_file = ttk.Label(frm, text='Nessun brano selezionato', width=42)
+        self.lbl_file.grid(row=2, column=1, columnspan=2, sticky='w', padx=10)
+
+        self.sens = tk.DoubleVar(value=1.0)
+        self.click = tk.DoubleVar(value=1.0)
+        self.cleanup = tk.DoubleVar(value=0.0)
+        self._slider(frm, 3, 'Sensibilità', self.sens, 0.5, 2.0)
+        self._slider(frm, 4, 'Rimozione click', self.click, 0.0, 1.0)
+        self._slider(frm, 5, 'Pulizia extra', self.cleanup, 0.0, 1.0)
+
+        self.btn_run = ttk.Button(frm, text='Elabora ed esporta', command=self.start, state='disabled')
+        self.btn_run.grid(row=6, column=0, columnspan=3, pady=(16, 8), sticky='we')
+        self.bar = ttk.Progressbar(frm, mode='indeterminate')
+        self.bar.grid(row=7, column=0, columnspan=3, sticky='we')
+        self.status = ttk.Label(frm, text='')
+        self.status.grid(row=8, column=0, columnspan=3, sticky='w', pady=(6, 0))
+
+    def _slider(self, frm, row, text, var, lo, hi):
+        ttk.Label(frm, text=text).grid(row=row, column=0, sticky='w', pady=6)
+        ttk.Scale(frm, from_=lo, to=hi, variable=var, length=260).grid(row=row, column=1, padx=10)
+        val = ttk.Label(frm, width=5)
+        val.grid(row=row, column=2, sticky='e')
+        upd = lambda *_: val.config(text=f'{var.get():.2f}')
+        var.trace_add('write', upd)
+        upd()
+
+    def open_file(self):
+        p = filedialog.askopenfilename(title='Apri brano', filetypes=FILETYPES)
+        if p:
+            self.path = p
+            self.lbl_file.config(text=os.path.basename(p))
+            self.btn_run.config(state='normal')
+            self.status.config(text='')
+
+    def start(self):
+        if not self.path:
+            return
+        self.btn_run.config(state='disabled')
+        self.btn_open.config(state='disabled')
+        self.status.config(text='Elaborazione in corso…')
+        self.bar.start(12)
+        args = (self.path, self.sens.get(), self.cleanup.get(), self.click.get())
+        threading.Thread(target=self.work, args=args, daemon=True).start()
+
+    def work(self, path, sens, cleanup, click):
+        try:
+            x, sr = ke.load_audio(path)
+            rest, kick, onsets, _ = ke.process(x, sr, sens=sens, cleanup=cleanup, click=click, verbose=False)
+            base = os.path.splitext(path)[0]
+            ke.save_wav(base + ' - senza kick.wav', rest, sr, 24)
+            ke.save_wav(base + ' - solo kick.wav', kick, sr, 24)
+            self.root.after(0, self.done, None, len(onsets), os.path.dirname(path))
+        except Exception as e:  # noqa: BLE001
+            self.root.after(0, self.done, f'{type(e).__name__}: {e}', 0, None)
+
+    def done(self, err, n, folder):
+        self.bar.stop()
+        self.btn_run.config(state='normal')
+        self.btn_open.config(state='normal')
+        if err:
+            self.status.config(text='Errore.')
+            messagebox.showerror(APP_NAME, f"Si è verificato un errore:\n\n{err}")
+        else:
+            self.status.config(text=f'Fatto: {n} kick trovati.')
+            messagebox.showinfo(APP_NAME, f'Fatto! Kick trovati: {n}\n\nFile salvati in:\n{folder}')
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

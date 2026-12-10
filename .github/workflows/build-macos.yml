@@ -1,0 +1,70 @@
+name: Build macOS app
+
+on:
+  push:
+    branches: [main, 'claude/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Dipendenze (wheel compatibili macOS 12 x86_64)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+          python -m pip install --target deps --only-binary=:all: \
+            --platform macosx_12_0_x86_64 --python-version 3.12 numpy scipy
+
+      - name: ffmpeg statico x86_64
+        run: |
+          for i in 1 2 3 4; do
+            curl -fL -o ffmpeg.zip https://evermeet.cx/ffmpeg/getrelease/zip && break
+            sleep $((i*10))
+          done
+          unzip -o ffmpeg.zip
+          chmod +x ffmpeg
+          file ffmpeg
+          ./ffmpeg -version | head -1
+
+      - name: Controllo import
+        run: |
+          export PYTHONPATH="$PWD/deps"
+          python -c "import kick_engine, app; print('import ok')"
+
+      - name: PyInstaller
+        run: |
+          export PYTHONPATH="$PWD/deps"
+          pyinstaller --noconfirm --windowed --name "TMFU Kick Remover" \
+            --target-arch x86_64 --osx-bundle-identifier com.tmfu.kickremover \
+            --paths deps --add-binary "ffmpeg:." app.py
+          /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 12.0" \
+            "dist/TMFU Kick Remover.app/Contents/Info.plist" || \
+          /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 12.0" \
+            "dist/TMFU Kick Remover.app/Contents/Info.plist"
+          cd dist && ditto -c -k --sequesterRsrc --keepParent "TMFU Kick Remover.app" "TMFU-Kick-Remover-macOS-Intel.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TMFU-Kick-Remover-macOS-Intel
+          path: dist/TMFU-Kick-Remover-macOS-Intel.zip
+
+      - name: Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: TMFU Kick Remover (build ${{ github.run_number }})
+          make_latest: true
+          files: dist/TMFU-Kick-Remover-macOS-Intel.zip
