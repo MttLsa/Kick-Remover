@@ -45,7 +45,7 @@ class App:
         fam = 'Inter' if 'Inter' in tkfont.families() else tkfont.nametofont('TkDefaultFont').actual('family')
         self.f = (fam, 13)
         style = ttk.Style()
-        for s in ('TLabel', 'TButton', 'TScale'):
+        for s in ('TLabel', 'TButton', 'TScale', 'TCheckbutton'):
             style.configure(s, font=self.f)
 
         frm = ttk.Frame(root, padding=20)
@@ -71,12 +71,16 @@ class App:
         self._slider(frm, 5, 'Rimozione click', self.click, 0.0, 1.0)
         self._slider(frm, 6, 'Pulizia extra', self.cleanup, 0.0, 1.0)
 
+        self.snare = tk.BooleanVar(value=False)
+        self.chk_snare = ttk.Checkbutton(frm, text='Rimuovi anche lo snare', variable=self.snare)
+        self.chk_snare.grid(row=7, column=0, columnspan=3, sticky='w', pady=(10, 0))
+
         self.btn_run = ttk.Button(frm, text='Elabora ed esporta', command=self.start, state='disabled')
-        self.btn_run.grid(row=7, column=0, columnspan=3, pady=(16, 8), sticky='we')
+        self.btn_run.grid(row=8, column=0, columnspan=3, pady=(16, 8), sticky='we')
         self.bar = ttk.Progressbar(frm, mode='indeterminate')
-        self.bar.grid(row=8, column=0, columnspan=3, sticky='we')
+        self.bar.grid(row=9, column=0, columnspan=3, sticky='we')
         self.status = ttk.Label(frm, text='')
-        self.status.grid(row=9, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        self.status.grid(row=10, column=0, columnspan=3, sticky='w', pady=(6, 0))
 
     def _slider(self, frm, row, text, var, lo, hi):
         ttk.Label(frm, text=text).grid(row=row, column=0, sticky='w', pady=6)
@@ -128,12 +132,13 @@ class App:
         self.btn_run.config(state='disabled')
         self.btn_open.config(state='disabled')
         self.btn_dir.config(state='disabled')
+        self.chk_snare.config(state='disabled')
         self.status.config(text='Elaborazione in corso…')
         self.bar.start(12)
-        args = (self.path, self.sens.get(), self.cleanup.get(), self.click.get(), self.outdir)
+        args = (self.path, self.sens.get(), self.cleanup.get(), self.click.get(), self.outdir, self.snare.get())
         threading.Thread(target=self.work, args=args, daemon=True).start()
 
-    def work(self, path, sens, cleanup, click, outdir=None):
+    def work(self, path, sens, cleanup, click, outdir=None, snare=False):
         try:
             log(f'--- {path}\nPATH={os.environ.get("PATH")}')
             x, sr = ke.load_audio(path)
@@ -142,12 +147,24 @@ class App:
             if outdir:
                 base = os.path.join(outdir, os.path.basename(base))
             outs = [base + ' - senza kick.wav', base + ' - solo kick.wav']
-            for out, data in zip(outs, (rest, kick)):
+            datas = [rest, kick]
+            n_snare = None
+            if snare:
+                try:
+                    rest2, sn, s_on = ke.process_snare(rest, sr, sens=sens, amount=click, verbose=False)
+                    n_snare = len(s_on)
+                    outs = [base + ' - senza kick e snare.wav', base + ' - solo kick.wav',
+                            base + ' - solo snare.wav']
+                    datas = [rest2, kick, sn]
+                except RuntimeError as e:  # nessuno snare: esportiamo comunque il kick
+                    log(f'snare: {e}')
+                    n_snare = 0
+            for out, data in zip(outs, datas):
                 ke.save_wav(out, data, sr, 24)
                 if not os.path.isfile(out) or os.path.getsize(out) == 0:
                     raise IOError(f'Il file non è stato scritto:\n{out}')
                 log(f'salvato: {out}')
-            self.root.after(0, self.done, None, len(onsets), outs)
+            self.root.after(0, self.done, None, (len(onsets), n_snare), outs)
         except Exception as e:  # noqa: BLE001
             tb = traceback.format_exc()
             log(tb)
@@ -157,21 +174,28 @@ class App:
                        'Impostazioni di Sistema > Privacy e sicurezza > File e cartelle.')
             else:
                 msg = f'{type(e).__name__}: {e}'
-            self.root.after(0, self.done, f'{msg}\n\nDettagli nel log:\n{LOG}', 0, None)
+            self.root.after(0, self.done, f'{msg}\n\nDettagli nel log:\n{LOG}', (0, None), None)
 
     def done(self, err, n, folder):
         self.bar.stop()
         self.btn_run.config(state='normal')
         self.btn_open.config(state='normal')
         self.btn_dir.config(state='normal')
+        self.chk_snare.config(state='normal')
+        n, n_snare = n
         if err:
             self.status.config(text='Errore.')
             messagebox.showerror(APP_NAME, f"Si è verificato un errore:\n\n{err}")
         else:
             outs = folder
-            self.status.config(text=f'Fatto: {n} kick trovati.')
+            found = f'Kick trovati: {n}'
+            if n_snare == 0:
+                found += ' (nessuno snare riconoscibile: rimosso solo il kick)'
+            elif n_snare:
+                found += f', snare trovati: {n_snare}'
+            self.status.config(text=f'Fatto: {found}.')
             names = '\n'.join(os.path.basename(o) for o in outs)
-            messagebox.showinfo(APP_NAME, f'Fatto! Kick trovati: {n}\n\nFile salvati in:\n'
+            messagebox.showinfo(APP_NAME, f'Fatto! {found}\n\nFile salvati in:\n'
                                           f'{os.path.dirname(outs[0])}\n\n{names}')
             subprocess.run(['open', '-R', outs[0]], check=False)
 

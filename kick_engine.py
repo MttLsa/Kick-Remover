@@ -8,7 +8,10 @@ Removes only the kick drum from a full mix:
     phase-coherently -> everything else stays untouched
  4. optional spectral clean-up of the small leftovers (soft Wiener mask)
 
-Usage: python kickremover.py input.wav [--out-dir DIR] [--cleanup 0..1]
+Optionally (--snare) removes the snare too, with the same learn-and-subtract
+approach plus a longer spectral clean-up for the snare's noisy wires.
+
+Usage: python kick_engine.py input.wav [--out-dir DIR] [--cleanup 0..1] [--snare]
 """
 import argparse
 import os
@@ -103,10 +106,10 @@ def detect_kicks(x, sr, sens=1.0):
     return on
 
 
-def pick_kick_cluster(x, sr, cand, L, pre, min_sim=0.75):
+def pick_kick_cluster(x, sr, cand, L, pre, min_sim=0.75, lp=None):
     """Among onset candidates keep the biggest group of mutually similar hits
     (the kick), rejecting bass notes, toms, etc."""
-    lp = butter(4, 2000, 'low', fs=sr, output='sos')
+    lp = butter(4, 2000, 'low', fs=sr, output='sos') if lp is None else lp
     n = int(min(L, 0.12 * sr))
     mono = sosfiltfilt(lp, x.mean(1))
     F = []
@@ -139,10 +142,10 @@ def pick_kick_cluster(x, sr, cand, L, pre, min_sim=0.75):
     return ok[c >= min_sim], c
 
 
-def matched_filter_onsets(x, sr, tpl, pre, thr=0.7, min_gap=0.09):
+def matched_filter_onsets(x, sr, tpl, pre, thr=0.7, min_gap=0.09, lp=None):
     """Find every kick by sliding the learned kick over the track (normalized
     cross-correlation in the band where the kick lives)."""
-    lp = butter(4, 2000, 'low', fs=sr, output='sos')
+    lp = butter(4, 2000, 'low', fs=sr, output='sos') if lp is None else lp
     n = int(min(len(tpl), 0.12 * sr))
     m = sosfiltfilt(lp, x.mean(1))
     t = sosfiltfilt(lp, tpl.mean(1))[:n]
@@ -161,7 +164,7 @@ def matched_filter_onsets(x, sr, tpl, pre, thr=0.7, min_gap=0.09):
 
 
 # --------------------------------------------------------- 2. learn the kick
-def learn_template(x, sr, onsets, L, pre):
+def learn_template(x, sr, onsets, L, pre, lp=None, lowb=None, attack_ms=120.0):
     n, ch = x.shape
     segs = []
     for o in onsets:
@@ -172,8 +175,8 @@ def learn_template(x, sr, onsets, L, pre):
     segs = np.array(segs)  # (H, L, ch)
     tpl = np.median(segs, 0)
     maxlag = int(0.004 * sr)
-    lp = butter(4, 2000, 'low', fs=sr, output='sos')
-    lowb = butter(4, 300, 'low', fs=sr, output='sos')
+    lp = butter(4, 2000, 'low', fs=sr, output='sos') if lp is None else lp
+    lowb = butter(4, 300, 'low', fs=sr, output='sos') if lowb is None else lowb
     H = len(segs)
     keep = np.ones(H, bool)
     for it in range(6):
@@ -209,8 +212,52 @@ def learn_template(x, sr, onsets, L, pre):
         else:
             tpl = np.median(sel, 0)
         tpl *= np.median(g)
-    tpl = enforce_decay(tpl, sr, nper=2048, attack_ms=120.0)
+    tpl = enforce_decay(tpl, sr, nper=2048, attack_ms=attack_ms)
     # fade-in/out the template edges
+    f_in, f_out = int(0.0005 * sr), int(0.03 * sr)
+    tpl[:f_in] *= np.linspace(0, 1, f_in)[:, None]
+    tpl[-f_out:] *= np.linspace(1, 0, f_out)[:, None]
+    return tpl
+
+
+def align_hits(x, sr, onsets, pre, ref, al_sos, win, maxlag):
+    """Fractional lag of every hit vs `ref` (already filtered, length `win`),
+    measured in the band `al_sos` over the first `win` samples of the hit."""
+    lags = []
+    for o in onsets:
+        s0 = max(0, o - pre - maxlag)
+        seg = sosfiltfilt(al_sos, x[s0:o - pre + win + maxlag].mean(1))
+        r = np.zeros(len(seg))
+        off = (o - pre) - s0
+        r[off:off + win] = ref[:max(0, min(win, len(seg) - off))]
+        lags.append(best_lag(seg, r, maxlag) if len(seg) > 2 * maxlag + 30 else 0.0)
+    return np.array(lags)
+
+
+def learn_template_robust(x, sr, onsets, L, pre, al_sos, lags):
+    """Template for sounds that don't dominate their band (snare): undo each
+    hit's lag, normalise its level (measured in `al_sos`, where the hit
+    dominates) and take a trimmed mean. What isn't locked to the hits averages
+    away."""
+    n = len(x)
+    segs = []
+    for o, lg in zip(onsets, lags):
+        if o - pre >= 0 and o - pre + L <= n:
+            segs.append(frac_shift(x[o - pre:o - pre + L], -lg))
+    segs = np.array(segs)
+    w = int(0.08 * sr)
+    hf = sosfiltfilt(al_sos, segs[:, :w].mean(2), axis=1)
+    ref = np.median(hf, 0)
+    g = hf @ ref / max(ref @ ref, 1e-12)
+    g = np.clip(g, 0.25 * np.median(g), 4 * np.median(g))
+    sel = segs / g[:, None, None]
+    if len(sel) >= 5:
+        lo, hi = np.percentile(sel, [20, 80], axis=0)
+        m = (sel >= lo) & (sel <= hi)
+        tpl = (sel * m).sum(0) / np.maximum(m.sum(0), 1)
+    else:
+        tpl = np.median(sel, 0)
+    tpl *= np.median(g)
     f_in, f_out = int(0.0005 * sr), int(0.03 * sr)
     tpl[:f_in] *= np.linspace(0, 1, f_in)[:, None]
     tpl[-f_out:] *= np.linspace(1, 0, f_out)[:, None]
@@ -239,13 +286,13 @@ def enforce_decay(tpl, sr, nper=2048, hop=None, attack_ms=120.0):
 
 
 # ---------------------------------------------- 3. coherent per-hit subtraction
-def subtract_kicks(x, sr, onsets, tpl, pre, knots=6, ridge=0.3):
+def subtract_kicks(x, sr, onsets, tpl, pre, knots=6, ridge=0.3, lp=None, lags=None):
     n, ch = x.shape
     L = len(tpl)
     kick = np.zeros_like(x)
     resid = x.copy()
     maxlag = int(0.004 * sr)
-    lp = butter(4, 2000, 'low', fs=sr, output='sos')
+    lp = butter(4, 2000, 'low', fs=sr, output='sos') if lp is None else lp
     ref = sosfiltfilt(lp, tpl.mean(1))
     # smooth gain basis: overlapping raised-cosine bumps (log-spaced, dense early)
     t = np.arange(L)
@@ -263,14 +310,14 @@ def subtract_kicks(x, sr, onsets, tpl, pre, knots=6, ridge=0.3):
     B = np.array(B)  # (K, L)
     B /= B.sum(0, keepdims=True) + 1e-12
     info = []
-    for o in onsets:
+    for k, o in enumerate(onsets):
         s = o - pre
         if s < 0:
             continue
         e = min(n, s + L)
         seg = resid[s:e]
         ll = e - s
-        lag = best_lag(sosfiltfilt(lp, seg.mean(1), padlen=min(ll - 1, 27)) if ll > 30 else seg.mean(1), ref[:ll], maxlag)
+        lag = lags[k] if lags is not None else best_lag(sosfiltfilt(lp, seg.mean(1), padlen=min(ll - 1, 27)) if ll > 30 else seg.mean(1), ref[:ll], maxlag)
         tp = frac_shift(tpl, lag)[:ll]
         est = np.zeros((ll, ch))
         for c in range(ch):
@@ -317,7 +364,7 @@ def spectral_cleanup(x, kick, sr, amount=0.5, bass_protect=0.5):
 
 
 # ------------------------------------------- 4b. attack / click clean-up
-def attack_cleanup(r, sr, onsets, amount=1.0, win_ms=(-4, 30), floor=0.05, nper=256):
+def attack_cleanup(r, sr, onsets, amount=1.0, win_ms=(-4, 30), floor=0.05, nper=256, full_ms=12):
     """The kick's click changes from hit to hit, so it can't be subtracted
     phase-coherently. Around each hit, every time-frequency bin that rose above
     what was there just before the hit is pulled back toward that background
@@ -335,7 +382,7 @@ def attack_cleanup(r, sr, onsets, amount=1.0, win_ms=(-4, 30), floor=0.05, nper=
     W = a1 - a0
     # amount ramps: full in the first 12 ms, fading out by the window end
     tw = (np.arange(W) + a0) * hop / sr * 1000
-    ramp = np.clip((win_ms[1] - tw) / (win_ms[1] - 12), 0, 1)
+    ramp = np.clip((win_ms[1] - tw) / (win_ms[1] - full_ms), 0, 1)
     ramp = np.minimum(ramp, np.clip((tw - win_ms[0]) / 2.0, 0, 1))
     G = np.ones_like(p)
     for o in onsets:
@@ -361,6 +408,101 @@ def attack_cleanup(r, sr, onsets, amount=1.0, win_ms=(-4, 30), floor=0.05, nper=
         m[max(0, o + int((win_ms[0] - 8) / 1000 * sr)):o + int((win_ms[1] + 8) / 1000 * sr)] = True
     out[m] = y[m]
     return out
+
+
+# ------------------------------------------------------------------ snare
+def detect_snares(x, sr, sens=1.0):
+    """Snare candidates: moments where the energy jumps at the same time in the
+    body band (150-1200 Hz) AND in the wire/noise band (2-9 kHz), comparing the
+    next 60 ms with the previous 30 ms. Hi-hats have no body, bass notes and
+    pads have no noise, so requiring both keeps mostly snares/claps."""
+    mono = x.mean(1)
+    hop = int(sr * 0.001)
+    a, b = int(0.06 * sr), int(0.03 * sr)
+    J = []
+    for band in ([150, 1200], [2000, min(9000, 0.45 * sr)]):
+        y = sosfiltfilt(butter(4, band, 'band', fs=sr, output='sos'), mono) ** 2
+        c = np.concatenate([[0], np.cumsum(y)])
+        t = np.arange(b, len(mono) - a, hop)
+        J.append(np.sqrt(((c[t + a] - c[t]) / a) / ((c[t] - c[t - b]) / b + 1e-12)))
+    jb, jh = J
+    score = np.sqrt(jb * jh) * ((jb > 1.1) & (jh > 1.1))
+    pk, _ = find_peaks(score, height=1 + 0.5 / sens, distance=int(0.09 * sr / hop))
+    return b + pk * hop
+
+
+def process_snare(x, sr, sens=1.0, amount=1.0, verbose=True):
+    """Same idea as the kick: learn the track's snare, subtract its tonal body
+    phase-coherently (< 1.2 kHz), then pull the noisy wires/attack of every hit
+    back to the background level."""
+    cand = detect_snares(x, sr, sens * 2)  # generous: the gates below decide
+    if len(cand) < 3:
+        raise RuntimeError('Troppo pochi snare trovati')
+    pre = int(0.008 * sr)
+    L0 = int(0.12 * sr)
+    bp = butter(4, [150, min(6000, 0.45 * sr)], 'band', fs=sr, output='sos')
+    body = butter(4, [150, 1200], 'band', fs=sr, output='sos')
+    mono = x.mean(1)
+    xl = sosfiltfilt(body, mono)
+    xh = sosfiltfilt(butter(4, [2000, min(9000, 0.45 * sr)], 'band', fs=sr, output='sos'), mono)
+    w60, w30 = int(0.06 * sr), int(0.03 * sr)
+
+    def jumps(o):
+        # energy after the hit vs just before, in the body and in the wires
+        if o <= w30 or o + w60 > len(mono):
+            return 1.0, 1.0
+        return tuple(np.sqrt(np.mean(y[o:o + w60] ** 2) / (np.mean(y[o - w30:o] ** 2) + 1e-12))
+                     for y in (xl, xh))
+
+    J = np.array([jumps(o) for o in cand])
+    score = np.sqrt(J[:, 0] * J[:, 1]) * (np.min(J, 1) > 1.1)
+    # seeds: clear snare hits only. If there are none, there is no snare to
+    # remove (better to say so than to carve holes in hats/kick leftovers)
+    seeds = cand[score >= 3.5]
+    if len(seeds) < 4:
+        seeds = cand[score >= 1 + 1.5 / sens]
+    if len(seeds) < 4:
+        raise RuntimeError('Nessuno snare riconoscibile nel brano')
+    first, _ = pick_kick_cluster(x, sr, np.sort(seeds), L0, pre, min_sim=0.6, lp=bp)
+    if len(first) < 4:
+        first = np.sort(seeds)
+    # a real snare jumps in BOTH bands about as much as the seed snares
+    jref = np.log(np.maximum(np.median([jumps(o) for o in first], 0), 1.05))
+    lj = np.log(np.maximum(J, 1e-3))
+    ok = np.all(lj >= 0.35 * jref / sens, 1)
+    # ...and looks like them (similarity to the most typical seed)
+    sel, sim = pick_kick_cluster(x, sr, np.sort(np.concatenate([first, cand[ok]])), L0, pre,
+                                 min_sim=0.3 / sens, lp=bp)
+    onsets = np.array(sorted(set(sel.tolist()) & set(cand[ok].tolist()) | set(first.tolist())))
+    # drop doubles (same hit found twice)
+    keep = np.concatenate([[True], np.diff(onsets) > 0.06 * sr])
+    onsets = onsets[keep]
+    if len(onsets) < 3:
+        raise RuntimeError('Troppo pochi snare trovati')
+    gaps = np.diff(onsets)
+    L = int(min(0.3 * sr, max(0.12 * sr, 0.98 * np.percentile(gaps, 10))))
+    # align the hits on their attack in 1-8 kHz, where the snare dominates
+    # (the body band is often covered by bass, pads, vocals)
+    hb = butter(4, [1000, min(8000, 0.45 * sr)], 'band', fs=sr, output='sos')
+    w = int(0.08 * sr)
+    ref_hit = onsets[int(np.argmax([np.prod(jumps(o)) for o in onsets]))]
+    ref = sosfiltfilt(hb, x[ref_hit - pre:ref_hit - pre + w].mean(1))
+    lags = align_hits(x, sr, onsets, pre, ref, hb, w, int(0.03 * sr))
+    onsets = onsets + np.round(lags).astype(int)
+    lags = np.zeros(len(onsets))
+    for _ in range(2):
+        tpl = learn_template_robust(x, sr, onsets, L, pre, hb, lags)
+        ref = sosfiltfilt(hb, tpl[:w].mean(1))
+        lags = align_hits(x, sr, onsets, pre, ref, hb, w, int(0.002 * sr))
+    tpl = learn_template_robust(x, sr, onsets, L, pre, hb, lags)
+    # phase-coherent subtraction only of the tonal body (< 1.2 kHz); the
+    # wires/noise above vary from hit to hit and are handled by attack_cleanup
+    tpl = sosfiltfilt(butter(4, 1200, 'low', fs=sr, output='sos'), tpl, axis=0)
+    resid, sn, _ = subtract_kicks(x, sr, onsets, tpl, pre, lp=bp, lags=lags)
+    rest = attack_cleanup(resid, sr, onsets, amount=amount, win_ms=(-4, 180), nper=512, full_ms=50)
+    if verbose:
+        print(f'snare trovati: {len(onsets)}')
+    return rest, x - rest, onsets
 
 
 # ---------------------------------------------------------------- pipeline
@@ -421,11 +563,17 @@ def main():
     ap.add_argument('--cleanup', type=float, default=0.0)
     ap.add_argument('--bass-protect', type=float, default=0.5)
     ap.add_argument('--click', type=float, default=1.0)
+    ap.add_argument('--snare', action='store_true', help='rimuovi anche lo snare')
     a = ap.parse_args()
     x, sr = load_audio(a.input)
     rest, kick, _, _ = process(x, sr, a.sens, a.cleanup, a.bass_protect, a.click)
     base = os.path.splitext(os.path.basename(a.input))[0]
-    save_wav(os.path.join(a.out_dir, f'{base} - senza kick.wav'), rest, sr)
+    if a.snare:
+        rest, snare, _ = process_snare(rest, sr, a.sens)
+        save_wav(os.path.join(a.out_dir, f'{base} - senza kick e snare.wav'), rest, sr)
+        save_wav(os.path.join(a.out_dir, f'{base} - solo snare.wav'), snare, sr)
+    else:
+        save_wav(os.path.join(a.out_dir, f'{base} - senza kick.wav'), rest, sr)
     save_wav(os.path.join(a.out_dir, f'{base} - solo kick.wav'), kick, sr)
 
 

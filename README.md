@@ -2,6 +2,7 @@
 
 App per macOS (Intel, da macOS 12 in su) di **TMFU audiovibe** che rimuove solo il kick da un brano intero.
 Esporta `<nome> - senza kick.wav` e `<nome> - solo kick.wav` (24 bit) accanto al file originale, oppure nella cartella scelta con **Imposta cartella** (la scelta viene ricordata).
+Spuntando **Rimuovi anche lo snare** l'app toglie anche il rullante ed esporta `<nome> - senza kick e snare.wav`, `<nome> - solo kick.wav` e `<nome> - solo snare.wav` (se nel brano non c'è uno snare riconoscibile viene rimosso solo il kick).
 Formati supportati: WAV, AIFF, FLAC, MP3 (ffmpeg è già incluso).
 
 ## Scaricare
